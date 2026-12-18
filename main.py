@@ -51,7 +51,8 @@ PACKAGES = {
 JSON_STORAGE_FILE = "keys_storage.json"
 PORT          = int(os.getenv("PORT", 8080))
 SELF_URL      = os.getenv("SELF_URL", "").strip()
-PING_INTERVAL = int(os.getenv("PING_INTERVAL", 240))
+# ✅ ĐỔI: Ping mỗi 60 giây (1 phút) — thay vì 240s
+PING_INTERVAL = int(os.getenv("PING_INTERVAL", 60))
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -145,12 +146,8 @@ def count_user_keys(user_id):
 def gen_order_code():
     return "HDX" + "".join(random.choices(string.digits, k=6))
 
-# ================== LẤY KEY TỪ POOL (XOÁ LUÔN, KHÔNG LẶP) ==================
+# ================== LẤY KEY TỪ POOL ==================
 def pop_key_from_pool(plan_code):
-    """
-    Lấy 1 key available trong pool và XOÁ HẲN khỏi pool.
-    Trả về (key_code, expires) hoặc (None, None) nếu hết key.
-    """
     cur.execute(
         "SELECT id, key_code, expires FROM key_pool WHERE plan=? AND status='available' ORDER BY id ASC LIMIT 1",
         (plan_code,),
@@ -171,18 +168,14 @@ def count_pool(plan_code=None):
 
 def backup_keys_to_json():
     try:
-        cur.execute(
-            "SELECT key_code, plan, product, expires, status, added_at FROM key_pool"
-        )
+        cur.execute("SELECT key_code, plan, product, expires, status, added_at FROM key_pool")
         rows = cur.fetchall()
         data = {
             "exported_at": datetime.now().isoformat(),
             "count": len(rows),
             "keys": [
-                {
-                    "key": r[0], "plan": r[1], "product": r[2],
-                    "expires": r[3], "status": r[4], "added_at": r[5],
-                }
+                {"key": r[0], "plan": r[1], "product": r[2],
+                 "expires": r[3], "status": r[4], "added_at": r[5]}
                 for r in rows
             ],
         }
@@ -229,7 +222,6 @@ def main_menu(user_id: int = 0):
     return InlineKeyboardMarkup(keyboard)
 
 def user_keyboard():
-    """Keyboard gửi cho user sau khi duyệt đơn (dưới tin nhắn key)"""
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🌐 Website", url=WEBSITE),
@@ -242,7 +234,6 @@ def user_keyboard():
     ])
 
 def group_broadcast_keyboard():
-    """Keyboard gửi lên GROUP — chỉ 2 nút: Vào Bot + Join Group"""
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🤖 VÀO BOT NGAY", url=BOT_LINK),
@@ -320,11 +311,8 @@ async def send_payment_info(chat_id: int, user, pkg_code: str, context: ContextT
 
     try:
         await context.bot.send_photo(
-            chat_id=chat_id,
-            photo=qr_url,
-            caption=caption,
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
+            chat_id=chat_id, photo=qr_url, caption=caption,
+            parse_mode=ParseMode.HTML, reply_markup=kb,
         )
         return True
     except Exception as e:
@@ -334,9 +322,7 @@ async def send_payment_info(chat_id: int, user, pkg_code: str, context: ContextT
         await context.bot.send_message(
             chat_id=chat_id,
             text=caption + f"\n\n🔗 <b>Link QR:</b> <a href='{qr_url}'>Bấm vào đây để xem QR</a>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-            disable_web_page_preview=False,
+            parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=False,
         )
         return True
     except Exception as e:
@@ -447,7 +433,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         else:
             lines = [f"👑 <b>KHO KEY CỦA TÔI</b> ({total} key)\n"]
-            for i, (code, product, price, status, date) in enumerate(keys, 1):
+            for code, product, price, status, date in keys:
                 icon = "🟢" if status == "active" else "🔴"
                 lines.append(
                     f"🔑 <b>{product}</b>\n"
@@ -552,7 +538,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ QUAY LẠI", callback_data="admin_panel")]])
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
-    # ============ ✅ ADMIN DUYỆT ĐƠN ============
     elif data.startswith("approve_"):
         if user.id != ADMIN_ID:
             await query.answer("Bạn không có quyền!", show_alert=True)
@@ -561,24 +546,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             order_id = int(data.replace("approve_", ""))
         except ValueError:
             return
-
         cur.execute(
             "SELECT user_id, username, full_name, package, price, created_at, order_code, status "
-            "FROM orders WHERE id=?",
-            (order_id,),
+            "FROM orders WHERE id=?", (order_id,),
         )
         row = cur.fetchone()
         if not row:
             await query.answer("Đơn không tồn tại!", show_alert=True)
             return
         uid, uname, fullname, pkg_name, price, created_at, order_code, ostatus = row
-
-        # ⚠️ Chống duyệt trùng
         if ostatus != "pending":
             await query.answer(f"Đơn này đã được xử lý rồi ({ostatus})!", show_alert=True)
             return
-
-        # Xác định plan_code
         plan_code = None
         for code, p in PACKAGES.items():
             if p["name"] == pkg_name:
@@ -587,11 +566,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not plan_code:
             await query.answer("Không xác định được gói!", show_alert=True)
             return
-
-        # ⚠️ Lấy key từ pool (XOÁ HẲN sau khi lấy)
         key_code, expires = pop_key_from_pool(plan_code)
         if not key_code:
-            # 🚨 HẾT KEY — báo admin rõ ràng, KHÔNG cập nhật đơn
             await query.answer("❌ HẾT KEY GÓI NÀY TRONG KHO!", show_alert=True)
             try:
                 await context.bot.send_message(
@@ -607,8 +583,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
             return
-
-        # ✅ Có key → ghi nhận & cập nhật DB
         now = datetime.now().strftime("%d/%m/%Y %H:%M")
         cur.execute(
             "INSERT INTO keys (user_id, key_code, product, price, purchased_at) VALUES (?,?,?,?,?)",
@@ -617,8 +591,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cur.execute("UPDATE orders SET status='approved' WHERE id=?", (order_id,))
         conn.commit()
         backup_keys_to_json()
-
-        # Gửi key cho user
         try:
             await context.bot.send_message(
                 uid,
@@ -632,13 +604,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "</blockquote>\n\n"
                 "⚠️ <i>Tối đa 2 thiết bị / key. Không chia sẻ key cho người khác!</i>\n\n"
                 "Cảm ơn bạn đã tin tưởng <b>HuyDaiXuVn.Site</b> 💎",
-                parse_mode=ParseMode.HTML,
-                reply_markup=user_keyboard(),
+                parse_mode=ParseMode.HTML, reply_markup=user_keyboard(),
             )
         except Exception as e:
             logging.warning(f"Gửi key cho user {uid} lỗi: {e}")
-
-        # Broadcast lên Group — CHỈ 2 nút: Vào Bot + Join Group
         if GROUP_ID:
             user_display = f"@{uname}" if uname else html.escape(fullname or str(uid))
             broadcast_text = (
@@ -654,16 +623,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             try:
                 await context.bot.send_message(
-                    GROUP_ID,
-                    broadcast_text,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=group_broadcast_keyboard(),
+                    GROUP_ID, broadcast_text,
+                    parse_mode=ParseMode.HTML, reply_markup=group_broadcast_keyboard(),
                     disable_web_page_preview=True,
                 )
             except Exception as e:
                 logging.warning(f"Group broadcast failed: {e}")
-
-        # Cập nhật tin nhắn bill của admin
         try:
             await query.edit_message_caption(
                 caption=f"✅ <b>ĐÃ DUYỆT ĐƠN #{order_id}</b>\n\n🔐 Key: <code>{key_code}</code>",
@@ -678,7 +643,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
-    # ============ ❌ ADMIN TỪ CHỐI ============
     elif data.startswith("reject_"):
         if user.id != ADMIN_ID:
             await query.answer("Bạn không có quyền!", show_alert=True)
@@ -687,7 +651,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             order_id = int(data.replace("reject_", ""))
         except ValueError:
             return
-
         cur.execute("SELECT user_id, status FROM orders WHERE id=?", (order_id,))
         row = cur.fetchone()
         if not row:
@@ -697,10 +660,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if ostatus != "pending":
             await query.answer(f"Đơn này đã được xử lý rồi ({ostatus})!", show_alert=True)
             return
-
         cur.execute("UPDATE orders SET status='rejected' WHERE id=?", (order_id,))
         conn.commit()
-
         try:
             await context.bot.send_message(
                 uid_r,
@@ -710,7 +671,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             pass
-
         try:
             await query.edit_message_caption(
                 caption=f"❌ <b>ĐÃ TỪ CHỐI ĐƠN #{order_id}</b>", parse_mode=ParseMode.HTML
@@ -747,13 +707,11 @@ async def receive_bill(update: Update, context: ContextTypes.DEFAULT_TYPE):
     order_id = cur.lastrowid
     conn.commit()
     context.user_data.pop("pending_pkg", None)
-
     await update.message.reply_text(
         "⏳ <b>ĐÃ GỬI BILL ĐẾN ADMIN!</b>\n\n"
         "<blockquote>Vui lòng chờ trong giây lát, Admin sẽ duyệt và cấp Key VIP cho bạn ngay.</blockquote>",
         parse_mode=ParseMode.HTML,
     )
-
     admin_text = (
         f"🔔 <b>ĐƠN HÀNG MỚI #{order_id} ({order_code})</b>\n\n"
         "<blockquote>"
@@ -764,29 +722,20 @@ async def receive_bill(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🕒 Thời gian: {now}"
         "</blockquote>"
     )
-    kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("✅ DUYỆT & CẤP KEY", callback_data=f"approve_{order_id}"),
-            InlineKeyboardButton("❌ TỪ CHỐI", callback_data=f"reject_{order_id}"),
-        ],
-    ])
-
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ DUYỆT & CẤP KEY", callback_data=f"approve_{order_id}"),
+        InlineKeyboardButton("❌ TỪ CHỐI", callback_data=f"reject_{order_id}"),
+    ]])
     try:
         if update.message.photo:
             await context.bot.send_photo(
-                ADMIN_ID,
-                update.message.photo[-1].file_id,
-                caption=admin_text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+                ADMIN_ID, update.message.photo[-1].file_id,
+                caption=admin_text, parse_mode=ParseMode.HTML, reply_markup=kb,
             )
         elif update.message.document:
             await context.bot.send_document(
-                ADMIN_ID,
-                update.message.document.file_id,
-                caption=admin_text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+                ADMIN_ID, update.message.document.file_id,
+                caption=admin_text, parse_mode=ParseMode.HTML, reply_markup=kb,
             )
         else:
             await context.bot.send_message(ADMIN_ID, admin_text, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -813,7 +762,6 @@ async def up_keys_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML,
         )
         return
-
     args = context.args
     if not args or args[0].lower() not in PACKAGES:
         await msg.reply_text(
@@ -822,23 +770,19 @@ async def up_keys_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML,
         )
         return
-
     plan_code = args[0].lower()
     product_name = PACKAGES[plan_code]["name"]
     doc = msg.reply_to_message.document
     if not doc.file_name.lower().endswith(".json"):
         await msg.reply_text("❌ File phải có định dạng <code>.json</code>", parse_mode=ParseMode.HTML)
         return
-
     status_msg = await msg.reply_text("⏳ Đang đọc file JSON & nạp key vào kho...")
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         local_path = f"upload_{doc.file_id}.json"
         await tg_file.download_to_drive(local_path)
-
         with open(local_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-
         items = []
         if isinstance(data, dict):
             if "keys" in data and isinstance(data["keys"], list):
@@ -847,12 +791,10 @@ async def up_keys_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 items = [data]
         elif isinstance(data, list):
             items = data
-
         if not items:
             await status_msg.edit_text("❌ Không tìm thấy danh sách key trong file JSON!")
             os.remove(local_path)
             return
-
         added = 0
         skipped = 0
         now = datetime.now().strftime("%d/%m/%Y %H:%M")
@@ -881,7 +823,6 @@ async def up_keys_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             os.remove(local_path)
         except Exception:
             pass
-
         await status_msg.edit_text(
             "✅ <b>NẠP KEY THÀNH CÔNG!</b>\n\n"
             "<blockquote>"
@@ -971,7 +912,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
         return
     logging.error(f"Unhandled error: {err}", exc_info=err)
 
-# ================== WEB SERVER & AUTO PING ==================
+# ================== WEB SERVER (AUTO-RESTART) ==================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/health", "/ping"):
@@ -1009,25 +950,39 @@ class HealthHandler(BaseHTTPRequestHandler):
         pass
 
 def start_http_server():
-    try:
-        server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
-        print(f"🌐 HTTP Health Server: http://0.0.0.0:{PORT}/")
-        server.serve_forever()
-    except OSError as e:
-        print(f"⚠️ Không thể mở cổng {PORT}: {e}")
+    """✅ Auto-restart nếu server crash"""
+    while True:
+        try:
+            server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
+            print(f"🌐 HTTP Health Server: http://0.0.0.0:{PORT}/")
+            server.serve_forever()
+        except OSError as e:
+            print(f"⚠️ Không thể mở cổng {PORT}: {e} — thử lại sau 5s...")
+            time.sleep(5)
+        except Exception as e:
+            print(f"⚠️ HTTP Server crash: {e} — khởi động lại sau 3s...")
+            time.sleep(3)
 
+# ================== AUTO-PING MỖI 1 PHÚT ==================
 async def auto_ping_task():
-    await asyncio.sleep(15)
+    """
+    ✅ Ping bản thân mỗi 60 giây (1 phút) — giữ bot luôn thức 24/7
+    ✅ Không bao giờ dừng dù lỗi — retry vô hạn
+    """
+    await asyncio.sleep(5)  # chờ 5s cho bot khởi động xong
     target = SELF_URL or f"http://127.0.0.1:{PORT}/"
-    print(f"🔄 Auto-ping → {target} (mỗi {PING_INTERVAL}s)")
-    async with httpx.AsyncClient(timeout=10) as client:
-        while True:
-            try:
+    print(f"🔄 Auto-ping → {target} (mỗi {PING_INTERVAL}s = {PING_INTERVAL//60} phút)")
+    ping_count = 0
+    while True:
+        ping_count += 1
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
                 r = await client.get(target)
-                print(f"✅ [{datetime.now().strftime('%H:%M:%S')}] Ping → {r.status_code}")
-            except Exception as e:
-                print(f"⚠️ Ping lỗi: {e}")
-            await asyncio.sleep(PING_INTERVAL)
+                print(f"✅ [{datetime.now().strftime('%H:%M:%S')}] Ping #{ping_count} → {r.status_code}")
+        except Exception as e:
+            print(f"⚠️ [{datetime.now().strftime('%H:%M:%S')}] Ping #{ping_count} lỗi: {e} — vẫn tiếp tục...")
+        # ✅ Luôn sleep PING_INTERVAL dù lỗi hay không — KHÔNG BAO GIỜ DỪNG
+        await asyncio.sleep(PING_INTERVAL)
 
 # ================== MAIN ==================
 def main():
@@ -1039,7 +994,9 @@ def main():
             print("✅ Đã xoá webhook cũ (nếu có)")
         except Exception as e:
             print(f"⚠️ Không xoá được webhook: {e}")
+        # ✅ Chạy auto-ping nền — mỗi 60s
         asyncio.create_task(auto_ping_task())
+        print(f"🚀 Đã bật auto-ping mỗi {PING_INTERVAL}s")
 
     app = (
         Application.builder()
@@ -1065,12 +1022,23 @@ def main():
 
     print("✅ Bot HuyDaiXuVn.Site đã sẵn sàng!")
     print(f"🌐 Health check: http://localhost:{PORT}/")
-    app.run_polling(
-        allowed_updates=["message", "callback_query"],
-        drop_pending_updates=False,
-        poll_interval=0.0,
-        timeout=10,
-    )
+    print(f"⏱️ Auto-ping: mỗi {PING_INTERVAL}s ({PING_INTERVAL//60} phút)")
+
+    # ✅ Vòng lặp vô hạn — bot không bao giờ tắt
+    while True:
+        try:
+            app.run_polling(
+                allowed_updates=["message", "callback_query"],
+                drop_pending_updates=False,
+                poll_interval=0.0,
+                timeout=10,
+            )
+        except Conflict:
+            print("⚠️ Conflict — instance khác đang chạy. Chờ 10s rồi thử lại...")
+            time.sleep(10)
+        except Exception as e:
+            print(f"⚠️ Polling crash: {e} — khởi động lại sau 5s...")
+            time.sleep(5)
 
 if __name__ == "__main__":
     main()
