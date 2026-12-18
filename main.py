@@ -913,54 +913,74 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logging.error(f"Unhandled error: {err}", exc_info=err)
 
 # ================== WEB SERVER (AUTO-RESTART) ==================
+
+# ================== WEB SERVER - FIX 501 ==================
 class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path in ("/", "/health", "/ping"):
+
+    def handle_health(self, send_body=True):
+        if self.path.split("?")[0] in ("/", "/health", "/ping"):
             body = (
-                "<!DOCTYPE html><html lang='vi'><head>"
+                "<!DOCTYPE html>"
+                "<html lang='vi'>"
+                "<head>"
                 "<meta charset='utf-8'>"
                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                 "<title>HuyDaiXuVn.Site Bot</title>"
                 "</head>"
-                "<body style='margin:0;font-family:Arial,sans-serif;text-align:center;"
-                "padding:60px 20px;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);"
-                "color:#fff;min-height:100vh;'>"
-                "<h1 style='font-size:2.5em;margin-bottom:10px;'>🚀 HuyDaiXuVn.Site Bot</h1>"
-                "<h2 style='color:#ffe066;font-weight:400;'>✅ Bot đang hoạt động 24/7</h2>"
-                "<p style='margin-top:30px;font-size:1.1em;'>"
-                f"🕒 <b>{datetime.now().strftime('%d/%m/%Y %H:%M:%S')}</b></p>"
-                f"<p>🌐 <a href='{WEBSITE}' style='color:#ffe066;text-decoration:none;font-weight:bold;'>{WEBSITE}</a></p>"
-                "<p style='margin-top:40px;opacity:0.8;font-size:0.9em;'>"
-                "💎 Hệ thống mua key tự động 100%</p>"
+                "<body style='font-family:Arial;text-align:center;"
+                "padding:60px 20px;background:#151b2b;color:white;'>"
+                "<h1>🚀 HuyDaiXuVn.Site Bot</h1>"
+                "<h2 style='color:#00ff88'>ONLINE - HTTP 200</h2>"
+                "<p>Bot Health Check: OK</p>"
+                f"<p>{datetime.now().strftime('%d/%m/%Y %H:%M:%S')}</p>"
                 "</body></html>"
             ).encode("utf-8")
+
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            self.wfile.write(body)
+
+            if send_body:
+                self.wfile.write(body)
+
         else:
+            body = b'{"error":"not found"}'
             self.send_response(404)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(b'{"error":"not found"}')
+
+            if send_body:
+                self.wfile.write(body)
+
+    def do_GET(self):
+        self.handle_health(send_body=True)
+
+    def do_HEAD(self):
+        self.handle_health(send_body=False)
 
     def log_message(self, *args):
         pass
 
+
 def start_http_server():
-    """✅ Auto-restart nếu server crash"""
     while True:
         try:
-            server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
-            print(f"🌐 HTTP Health Server: http://0.0.0.0:{PORT}/")
+            server = HTTPServer(
+                ("0.0.0.0", PORT),
+                HealthHandler
+            )
+            print(f"HTTP Health Server running on port {PORT}")
             server.serve_forever()
+
         except OSError as e:
-            print(f"⚠️ Không thể mở cổng {PORT}: {e} — thử lại sau 5s...")
+            print(f"HTTP Server Error: {e}")
             time.sleep(5)
+
         except Exception as e:
-            print(f"⚠️ HTTP Server crash: {e} — khởi động lại sau 3s...")
+            print(f"HTTP Server Crash: {e}")
             time.sleep(3)
 
 # ================== AUTO-PING MỖI 1 PHÚT ==================
@@ -1039,6 +1059,7 @@ def main():
         except Exception as e:
             print(f"⚠️ Polling crash: {e} — khởi động lại sau 5s...")
             time.sleep(5)
+
 
 if __name__ == "__main__":
     main()
