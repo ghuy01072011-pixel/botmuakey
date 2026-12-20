@@ -5,46 +5,58 @@ import json
 import asyncio
 import threading
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import (
+    SessionPasswordNeededError,
+    PhoneCodeInvalidError,
+    PhoneCodeExpiredError,
+    PhoneNumberInvalidError,
+    PhoneCodeHashEmptyError,
+    FloodWaitError
+)
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    ConversationHandler, CallbackQueryHandler,
-    ContextTypes, filters
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ConversationHandler,
+    ContextTypes,
+    filters
 )
 
-# ==========================================
-# HUYDAIXUVN TELEGRAM MANAGER
-# ==========================================
+# ======================================
+# HUYDAIXUVN TELEGRAM MANAGER VIP
+# ======================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9282620871:AAHHNc4nVBVgkOGYKS__T4hSlc0Qw-wUkqY")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "8363711905"))
+ADMIN_ID = 8363711905
 PORT = int(os.getenv("PORT", "10000"))
 
 DATA_FILE = Path("data.json")
 SESSION_FILE = Path("user.session")
 
-PHONE, OTP, PASSWORD = range(3)
-API_ID_STEP, API_HASH_STEP = range(3, 5)
+API_ID_STATE = 1
+API_HASH_STATE = 2
+PHONE_STATE = 3
+OTP_STATE = 4
+PASSWORD_STATE = 5
 
 tg = None
-bot_app = None
 pending_send = False
+bot_app = None
 
+
+# ======================================
+# DATABASE
+# ======================================
 
 def load_data():
-    if DATA_FILE.exists():
-        try:
-            return json.loads(DATA_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-
-    return {
+    default = {
         "api_id": 0,
         "api_hash": "",
         "groups": [],
@@ -52,6 +64,16 @@ def load_data():
         "draft": "",
         "sent": 0
     }
+
+    if not DATA_FILE.exists():
+        return default
+
+    try:
+        old = json.loads(DATA_FILE.read_text("utf-8"))
+        default.update(old)
+        return default
+    except Exception:
+        return default
 
 
 db = load_data()
@@ -64,14 +86,18 @@ def save_data():
     )
 
 
+# ======================================
+# SECURITY
+# ======================================
+
 def is_admin(update):
     user = update.effective_user
     chat = update.effective_chat
 
-    return (
-        user is not None
+    return bool(
+        user
         and user.id == ADMIN_ID
-        and chat is not None
+        and chat
         and chat.type == "private"
     )
 
@@ -80,32 +106,41 @@ async def guard(update):
     if not is_admin(update):
         if update.effective_message:
             await update.effective_message.reply_text(
-                "Bạn không có quyền sử dụng."
+                "Bạn không có quyền sử dụng bot."
             )
         return False
     return True
 
 
-# ==========================================
-# WEB HEALTH CHECK
-# ==========================================
+async def delete_input(update):
+    try:
+        await update.effective_message.delete()
+    except Exception:
+        pass
+
+
+# ======================================
+# WEB SERVER
+# ======================================
 
 class HealthHandler(BaseHTTPRequestHandler):
+
     def do_GET(self):
         if self.path not in ("/", "/health"):
             self.send_response(404)
             self.end_headers()
             return
 
-        content = json.dumps({
+        result = {
             "name": "HuyDaiXu Telegram Manager",
             "status": "online",
-            "telegram_connected": bool(
-                tg and tg.is_connected()
-            ),
-            "selected_groups": len(db["groups"]),
-            "links": len(db["links"])
-        }).encode()
+            "telegram": bool(tg and tg.is_connected()),
+            "groups": len(db["groups"]),
+            "links": len(db["links"]),
+            "sent": db["sent"]
+        }
+
+        content = json.dumps(result).encode()
 
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -118,33 +153,38 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 
 def start_web():
-    server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
+    server = ThreadingHTTPServer(
+        ("0.0.0.0", PORT),
+        HealthHandler
+    )
     server.serve_forever()
 
 
-# ==========================================
-# TELEGRAM USER ACCOUNT
-# ==========================================
+# ======================================
+# TELETHON CLIENT
+# ======================================
 
 async def get_client():
     global tg
 
     if not db["api_id"] or not db["api_hash"]:
-        raise RuntimeError(
-            "Chưa cài API. Sử dụng /setapi."
-        )
+        raise RuntimeError("Chưa cấu hình API. Dùng /setapi.")
 
     if tg is None:
-        session = (
-            SESSION_FILE.read_text(encoding="utf-8").strip()
-            if SESSION_FILE.exists()
-            else ""
-        )
+        session = ""
+
+        if SESSION_FILE.exists():
+            session = SESSION_FILE.read_text(
+                encoding="utf-8"
+            ).strip()
 
         tg = TelegramClient(
             StringSession(session),
             int(db["api_id"]),
-            db["api_hash"]
+            db["api_hash"],
+            request_retries=2,
+            connection_retries=2,
+            retry_delay=2
         )
 
     if not tg.is_connected():
@@ -161,56 +201,82 @@ async def save_session():
         )
 
 
-# ==========================================
+# ======================================
 # API CONFIGURATION
-# ==========================================
+# ======================================
 
 async def setapi(update, context):
     if not await guard(update):
         return ConversationHandler.END
 
     await update.message.reply_text(
-        "Nhập API ID của Telegram:"
+        "Nhập API ID Telegram:"
     )
-    return API_ID_STEP
+    return API_ID_STATE
 
 
 async def api_id_step(update, context):
-    try:
-        value = int(update.message.text.strip())
-        if value <= 0:
-            raise ValueError
-        context.user_data["api_id"] = value
-    except ValueError:
-        await update.message.reply_text("API ID không hợp lệ.")
-        return API_ID_STEP
+    raw = update.message.text.strip()
+    await delete_input(update)
 
-    await update.message.reply_text(
-        "Nhập API HASH trong tin nhắn riêng này:"
+    try:
+        api_id = int(raw)
+        if api_id <= 0:
+            raise ValueError
+
+        context.user_data["new_api_id"] = api_id
+
+    except ValueError:
+        await update.effective_chat.send_message(
+            "API ID không hợp lệ. Nhập lại:"
+        )
+        return API_ID_STATE
+
+    await update.effective_chat.send_message(
+        "Nhập API HASH:"
     )
-    return API_HASH_STEP
+    return API_HASH_STATE
 
 
 async def api_hash_step(update, context):
-    value = update.message.text.strip()
+    api_hash = update.message.text.strip()
+    await delete_input(update)
 
-    if not re.fullmatch(r"[a-fA-F0-9]{32}", value):
-        await update.message.reply_text("API HASH không hợp lệ.")
-        return API_HASH_STEP
+    if not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
+        await update.effective_chat.send_message(
+            "API HASH không hợp lệ. Nhập lại:"
+        )
+        return API_HASH_STATE
 
-    db["api_id"] = context.user_data["api_id"]
-    db["api_hash"] = value
+    # Nếu đổi API, không sử dụng session cũ.
+    if (
+        db["api_id"] != context.user_data["new_api_id"]
+        or db["api_hash"] != api_hash
+    ):
+        global tg
+
+        if tg and tg.is_connected():
+            await tg.disconnect()
+
+        tg = None
+
+        if SESSION_FILE.exists():
+            SESSION_FILE.unlink()
+
+    db["api_id"] = context.user_data["new_api_id"]
+    db["api_hash"] = api_hash
     save_data()
 
-    await update.message.reply_text(
-        "Đã lưu API configuration. Bây giờ sử dụng /login."
+    await update.effective_chat.send_message(
+        "Đã lưu API thành công. Dùng /login để đăng nhập."
     )
+
     return ConversationHandler.END
 
 
-# ==========================================
+# ======================================
 # LOGIN
-# ==========================================
+# ======================================
 
 async def login_start(update, context):
     if not await guard(update):
@@ -218,46 +284,130 @@ async def login_start(update, context):
 
     if not db["api_id"] or not db["api_hash"]:
         await update.message.reply_text(
-            "Hãy cấu hình API trước bằng /setapi."
+            "Bạn chưa cấu hình API.\nDùng /setapi trước."
         )
         return ConversationHandler.END
 
-    await update.message.reply_text(
-        "Nhập số điện thoại Telegram.\n"
-        "Ví dụ: +84901234567"
-    )
-    return PHONE
+    try:
+        client = await get_client()
+
+        if await client.is_user_authorized():
+            await update.message.reply_text(
+                "Tài khoản đã đăng nhập rồi."
+            )
+            return ConversationHandler.END
+
+        await update.message.reply_text(
+            "Nhập số điện thoại Telegram.\n"
+            "Ví dụ: +84901234567"
+        )
+
+        return PHONE_STATE
+
+    except Exception as e:
+        await update.message.reply_text(
+            f"Lỗi khởi tạo Telegram: {type(e).__name__}: {e}"
+        )
+        return ConversationHandler.END
 
 
 async def phone_step(update, context):
     phone = update.message.text.strip()
+    await delete_input(update)
 
     if not re.fullmatch(r"\+[1-9]\d{7,14}", phone):
-        await update.message.reply_text("Số điện thoại không hợp lệ.")
-        return PHONE
+        await update.effective_chat.send_message(
+            "Số điện thoại không hợp lệ. Ví dụ +84901234567"
+        )
+        return PHONE_STATE
 
     try:
         client = await get_client()
+
         context.user_data["phone"] = phone
 
+        # Luôn giữ hash chính xác của lần gửi mã này.
         sent = await client.send_code_request(phone)
-        context.user_data["phone_code_hash"] = sent.phone_code_hash
 
-        await update.message.reply_text(
-            "Đã gửi OTP. Nhập mã đăng nhập Telegram."
+        context.user_data["phone_code_hash"] = (
+            sent.phone_code_hash
         )
-        return OTP
+
+        await update.effective_chat.send_message(
+            "Đã gửi mã OTP.\n"
+            "Nhập mã mới nhất Telegram gửi cho bạn.\n"
+            "Dùng /cancel để hủy."
+        )
+
+        return OTP_STATE
+
+    except FloodWaitError as e:
+        await update.effective_chat.send_message(
+            f"Telegram yêu cầu chờ {e.seconds} giây trước khi gửi mã mới."
+        )
+        return ConversationHandler.END
+
+    except PhoneNumberInvalidError:
+        await update.effective_chat.send_message(
+            "Số điện thoại Telegram không hợp lệ."
+        )
+        return PHONE_STATE
 
     except Exception as e:
-        await update.message.reply_text(f"Lỗi: {e}")
+        await update.effective_chat.send_message(
+            f"Lỗi gửi OTP: {type(e).__name__}: {e}"
+        )
+        return PHONE_STATE
+
+
+async def resend_otp(update, context):
+    if not await guard(update):
         return ConversationHandler.END
+
+    try:
+        client = await get_client()
+
+        sent = await client.send_code_request(
+            context.user_data["phone"]
+        )
+
+        context.user_data["phone_code_hash"] = (
+            sent.phone_code_hash
+        )
+
+        await update.message.reply_text(
+            "Đã yêu cầu mã mới. Hãy nhập OTP mới nhất."
+        )
+
+        return OTP_STATE
+
+    except FloodWaitError as e:
+        await update.message.reply_text(
+            f"Hãy chờ {e.seconds} giây rồi thử lại."
+        )
+        return OTP_STATE
+
+    except Exception as e:
+        await update.message.reply_text(
+            f"Lỗi: {type(e).__name__}: {e}"
+        )
+        return OTP_STATE
 
 
 async def otp_step(update, context):
-    code = update.message.text.strip()
+    code = update.message.text.strip().replace(" ", "")
+    await delete_input(update)
+
+    if not code.isdigit():
+        await update.effective_chat.send_message(
+            "Mã OTP chỉ được chứa chữ số. Nhập lại:"
+        )
+        return OTP_STATE
 
     try:
-        await tg.sign_in(
+        client = await get_client()
+
+        await client.sign_in(
             phone=context.user_data["phone"],
             code=code,
             phone_code_hash=context.user_data["phone_code_hash"]
@@ -265,48 +415,95 @@ async def otp_step(update, context):
 
         await save_session()
 
-        await update.message.reply_text(
-            "Đăng nhập tài khoản thành công!"
+        await update.effective_chat.send_message(
+            "ĐĂNG NHẬP THÀNH CÔNG!\n"
+            "Session đã được lưu."
         )
+
+        context.user_data.clear()
         return ConversationHandler.END
 
     except SessionPasswordNeededError:
-        await update.message.reply_text(
-            "Tài khoản bật 2FA. Nhập mật khẩu 2FA."
+        await update.effective_chat.send_message(
+            "Tài khoản đang bật xác minh 2 bước.\n"
+            "Nhập mật khẩu 2FA trong chat riêng này."
         )
-        return PASSWORD
+        return PASSWORD_STATE
 
-    except Exception:
-        await update.message.reply_text(
-            "OTP không hợp lệ hoặc hết hạn. Hãy /login lại."
+    except PhoneCodeInvalidError:
+        await update.effective_chat.send_message(
+            "OTP không chính xác.\n"
+            "Kiểm tra mã mới nhất và nhập lại.\n"
+            "Không cần /login lại."
+        )
+        return OTP_STATE
+
+    except PhoneCodeExpiredError:
+        await update.effective_chat.send_message(
+            "OTP đã hết hạn.\n"
+            "Gửi /resend để yêu cầu mã mới."
+        )
+        return OTP_STATE
+
+    except PhoneCodeHashEmptyError:
+        await update.effective_chat.send_message(
+            "Thiếu mã xác thực của lần gửi OTP.\n"
+            "Hãy /cancel rồi /login lại."
         )
         return ConversationHandler.END
 
+    except FloodWaitError as e:
+        await update.effective_chat.send_message(
+            f"Telegram giới hạn xác thực. Chờ {e.seconds} giây."
+        )
+        return OTP_STATE
+
+    except Exception as e:
+        await update.effective_chat.send_message(
+            f"Lỗi xác thực: {type(e).__name__}: {e}"
+        )
+        return OTP_STATE
+
 
 async def password_step(update, context):
+    password = update.message.text.strip()
+    await delete_input(update)
+
     try:
-        await tg.sign_in(password=update.message.text.strip())
+        client = await get_client()
+        await client.sign_in(password=password)
+
         await save_session()
 
-        await update.message.reply_text(
-            "Đăng nhập và lưu session thành công!"
-        )
-    except Exception:
-        await update.message.reply_text(
-            "Mật khẩu 2FA không đúng."
+        await update.effective_chat.send_message(
+            "ĐĂNG NHẬP THÀNH CÔNG!\n"
+            "Session đã được lưu."
         )
 
-    return ConversationHandler.END
+        context.user_data.clear()
+        return ConversationHandler.END
+
+    except Exception as e:
+        await update.effective_chat.send_message(
+            f"Xác minh thất bại: {type(e).__name__}.\n"
+            "Kiểm tra mật khẩu 2FA và thử lại."
+        )
+        return PASSWORD_STATE
 
 
 async def cancel(update, context):
-    await update.message.reply_text("Đã hủy.")
+    context.user_data.clear()
+
+    await update.message.reply_text(
+        "Đã hủy thao tác."
+    )
+
     return ConversationHandler.END
 
 
-# ==========================================
-# GROUPS
-# ==========================================
+# ======================================
+# GROUP MANAGEMENT
+# ======================================
 
 async def groups(update, context):
     if not await guard(update):
@@ -316,7 +513,9 @@ async def groups(update, context):
         client = await get_client()
 
         if not await client.is_user_authorized():
-            await update.message.reply_text("Hãy /login trước.")
+            await update.message.reply_text(
+                "Hãy đăng nhập bằng /login."
+            )
             return
 
         result = []
@@ -327,7 +526,8 @@ async def groups(update, context):
 
             try:
                 participant = await client.get_participant(
-                    dialog.entity, "me"
+                    dialog.entity,
+                    "me"
                 )
 
                 role = type(participant).__name__
@@ -341,22 +541,25 @@ async def groups(update, context):
                     result.append(
                         f"{dialog.name}\nID: {dialog.id}"
                     )
+
             except Exception:
                 continue
 
         if not result:
             await update.message.reply_text(
-                "Không tìm thấy nhóm bạn quản trị."
+                "Không tìm thấy nhóm quản trị."
             )
             return
 
         await update.message.reply_text(
-            "NHÓM BẠN QUẢN TRỊ\n\n" +
-            "\n\n".join(result[:40])
+            "DANH SÁCH NHÓM ADMIN\n\n"
+            + "\n\n".join(result[:40])
         )
 
     except Exception as e:
-        await update.message.reply_text(f"Lỗi: {e}")
+        await update.message.reply_text(
+            f"Lỗi lấy nhóm: {type(e).__name__}: {e}"
+        )
 
 
 async def setgroup(update, context):
@@ -365,17 +568,26 @@ async def setgroup(update, context):
 
     if not context.args:
         await update.message.reply_text(
-            "Dùng: /setgroup ID_NHOM"
+            "Cách dùng: /setgroup ID_NHOM"
         )
         return
 
     try:
         group_id = int(context.args[0])
+
         client = await get_client()
+
+        if not await client.is_user_authorized():
+            await update.message.reply_text(
+                "Bạn chưa đăng nhập."
+            )
+            return
+
         entity = await client.get_entity(group_id)
 
         participant = await client.get_participant(
-            entity, "me"
+            entity,
+            "me"
         )
 
         role = type(participant).__name__
@@ -387,7 +599,7 @@ async def setgroup(update, context):
             "ChatParticipantCreator"
         ):
             await update.message.reply_text(
-                "Bạn không có quyền admin trong nhóm."
+                "Bạn không phải admin nhóm này."
             )
             return
 
@@ -395,17 +607,18 @@ async def setgroup(update, context):
         save_data()
 
         await update.message.reply_text(
-            f"Đã chọn nhóm: {entity.title}\n"
-            f"ID: {group_id}"
+            f"Đã chọn nhóm: {entity.title}\nID: {group_id}"
         )
 
     except Exception as e:
-        await update.message.reply_text(f"Lỗi: {e}")
+        await update.message.reply_text(
+            f"Lỗi: {type(e).__name__}: {e}"
+        )
 
 
-# ==========================================
-# LINKS - APPEND, NEVER OVERWRITE
-# ==========================================
+# ======================================
+# LINKS
+# ======================================
 
 async def addlink(update, context):
     if not await guard(update):
@@ -420,15 +633,16 @@ async def addlink(update, context):
     link = context.args[0].strip()
 
     if not re.match(r"^https?://", link):
-        await update.message.reply_text("Link không hợp lệ.")
+        await update.message.reply_text(
+            "Link không hợp lệ."
+        )
         return
 
     db["links"].append(link)
     save_data()
 
     await update.message.reply_text(
-        f"Đã thêm link!\n"
-        f"Tổng link hiện tại: {len(db['links'])}"
+        f"Đã thêm link.\nTổng link: {len(db['links'])}"
     )
 
 
@@ -440,12 +654,12 @@ async def links(update, context):
         await update.message.reply_text("Chưa có link.")
         return
 
-    result = "\n".join(
+    text = "\n".join(
         f"{i + 1}. {link}"
         for i, link in enumerate(db["links"])
     )
 
-    await update.message.reply_text(result[:4000])
+    await update.message.reply_text(text[:4000])
 
 
 async def clearlinks(update, context):
@@ -455,12 +669,14 @@ async def clearlinks(update, context):
     db["links"] = []
     save_data()
 
-    await update.message.reply_text("Đã xóa toàn bộ link.")
+    await update.message.reply_text(
+        "Đã xóa danh sách link."
+    )
 
 
-# ==========================================
-# FORWARDED TEXT DRAFT
-# ==========================================
+# ======================================
+# DRAFT / FORWARD
+# ======================================
 
 async def receive_draft(update, context):
     if not await guard(update):
@@ -471,16 +687,16 @@ async def receive_draft(update, context):
 
     if not content:
         await message.reply_text(
-            "Bản này lưu văn bản hoặc caption. "
-            "Ảnh/video chưa được sao chép."
+            "Hiện bản này lưu văn bản và caption. "
+            "Media chưa được hỗ trợ."
         )
         return
 
     context.user_data["draft_pending"] = content
 
     await message.reply_text(
-        "Đã nhận nội dung tạm.\n"
-        "Gõ /set để lưu làm nội dung gửi."
+        "Đã nhận nội dung.\n"
+        "Gõ /set để lưu làm nội dung mẫu."
     )
 
 
@@ -492,7 +708,7 @@ async def set_draft(update, context):
 
     if not content:
         await update.message.reply_text(
-            "Hãy forward hoặc gửi tin nhắn văn bản trước."
+            "Hãy gửi hoặc forward một tin nhắn văn bản trước."
         )
         return
 
@@ -502,7 +718,7 @@ async def set_draft(update, context):
     context.user_data.pop("draft_pending", None)
 
     await update.message.reply_text(
-        "Đã lưu nội dung mẫu thành công."
+        "Đã lưu nội dung mẫu."
     )
 
 
@@ -510,24 +726,30 @@ async def preview(update, context):
     if not await guard(update):
         return
 
-    message = db["draft"] or "(Chưa có nội dung mẫu)"
-    all_links = "\n".join(db["links"])
+    text = db["draft"] or "(Chưa có nội dung)"
+
+    if db["links"]:
+        text += "\n\n" + "\n".join(db["links"])
 
     await update.message.reply_text(
-        "NỘI DUNG CHUẨN BỊ\n\n"
-        + message
-        + ("\n\n" + all_links if all_links else "")
+        "NỘI DUNG XEM TRƯỚC\n\n" + text[:4000]
     )
 
 
-# ==========================================
-# MANUAL SEND - ONE SELECTED GROUP
-# ==========================================
+# ======================================
+# MANUAL SEND
+# ======================================
 
 async def send_command(update, context):
     global pending_send
 
     if not await guard(update):
+        return
+
+    if pending_send:
+        await update.message.reply_text(
+            "Đang có yêu cầu gửi chờ xác nhận."
+        )
         return
 
     if not db["groups"]:
@@ -538,40 +760,33 @@ async def send_command(update, context):
 
     if not db["draft"] and not db["links"]:
         await update.message.reply_text(
-            "Chưa có nội dung hoặc link."
+            "Chưa có nội dung gửi."
         )
         return
 
-    if pending_send:
-        await update.message.reply_text(
-            "Đang có yêu cầu gửi chờ xác nhận."
-        )
-        return
-
-    preview_text = db["draft"]
+    content = db["draft"]
 
     if db["links"]:
-        preview_text += "\n\n" + "\n".join(db["links"])
+        content += "\n\n" + "\n".join(db["links"])
 
-    if len(preview_text) > 4000:
-        await update.message.reply_text(
-            "Nội dung quá dài. Hãy giảm số lượng link."
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "XÁC NHẬN",
+            callback_data="send_confirm"
+        ),
+        InlineKeyboardButton(
+            "HỦY",
+            callback_data="send_cancel"
         )
-        return
+    ]])
 
     pending_send = True
 
-    keyboard = [[
-        InlineKeyboardButton("XÁC NHẬN GỬI", callback_data="confirm_send"),
-        InlineKeyboardButton("HỦY", callback_data="cancel_send")
-    ]]
-
     await update.message.reply_text(
-        "KIỂM TRA TRƯỚC KHI GỬI\n\n"
-        f"Nhóm đã chọn: {db['groups'][0]}\n\n"
-        f"{preview_text[:2500]}\n\n"
-        "Chỉ gửi khi bạn xác nhận bên dưới.",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        "XÁC NHẬN GỬI\n\n"
+        f"Nhóm: {db['groups'][0]}\n\n"
+        f"{content[:2500]}",
+        reply_markup=keyboard
     )
 
 
@@ -581,17 +796,20 @@ async def send_callback(update, context):
     query = update.callback_query
 
     if query.from_user.id != ADMIN_ID:
-        await query.answer("Không có quyền.", show_alert=True)
+        await query.answer(
+            "Không có quyền.",
+            show_alert=True
+        )
         return
 
     await query.answer()
 
-    if query.data == "cancel_send":
+    if query.data == "send_cancel":
         pending_send = False
-        await query.edit_message_text("Đã hủy gửi.")
+        await query.edit_message_text("Đã hủy.")
         return
 
-    if query.data != "confirm_send" or not pending_send:
+    if query.data != "send_confirm" or not pending_send:
         return
 
     pending_send = False
@@ -601,25 +819,27 @@ async def send_callback(update, context):
 
         if not await client.is_user_authorized():
             await query.edit_message_text(
-                "Tài khoản chưa đăng nhập. Dùng /login."
+                "Tài khoản chưa đăng nhập."
             )
             return
 
         group_id = db["groups"][0]
         entity = await client.get_entity(group_id)
 
-        message = db["draft"]
+        content = db["draft"]
 
         if db["links"]:
-            message += "\n\n" + "\n".join(db["links"])
+            content += "\n\n" + "\n".join(db["links"])
 
-        if not message.strip():
-            await query.edit_message_text("Không có nội dung.")
+        if not content.strip():
+            await query.edit_message_text(
+                "Không có nội dung."
+            )
             return
 
         await client.send_message(
             entity,
-            message,
+            content,
             link_preview=False
         )
 
@@ -627,18 +847,18 @@ async def send_callback(update, context):
         save_data()
 
         await query.edit_message_text(
-            "Đã gửi thành công đến nhóm được chọn."
+            "Đã gửi thành công đến nhóm đã chọn."
         )
 
     except Exception as e:
         await query.edit_message_text(
-            f"Gửi thất bại: {str(e)[:500]}"
+            f"Gửi thất bại: {type(e).__name__}: {e}"
         )
 
 
-# ==========================================
+# ======================================
 # STOP / STATUS / START
-# ==========================================
+# ======================================
 
 async def stop(update, context):
     global pending_send
@@ -647,8 +867,9 @@ async def stop(update, context):
         return
 
     pending_send = False
+
     await update.message.reply_text(
-        "Đã hủy các yêu cầu gửi đang chờ xác nhận."
+        "Đã hủy yêu cầu gửi đang chờ xác nhận."
     )
 
 
@@ -656,17 +877,15 @@ async def status(update, context):
     if not await guard(update):
         return
 
-    connected = bool(tg and tg.is_connected())
-
     await update.message.reply_text(
-        "HUYDAIXU MANAGER\n\n"
+        "HUYDAIXUVN MANAGER\n\n"
         f"Web: ONLINE\n"
-        f"Userbot: {'CONNECTED' if connected else 'DISCONNECTED'}\n"
-        f"API: {'CONFIGURED' if db['api_id'] else 'NOT SET'}\n"
-        f"Nhóm đang chọn: {len(db['groups'])}\n"
+        f"Telegram: {'CONNECTED' if tg and tg.is_connected() else 'DISCONNECTED'}\n"
+        f"API: {'CONFIGURED' if db['api_id'] else 'NOT CONFIGURED'}\n"
+        f"Nhóm: {len(db['groups'])}\n"
         f"Link: {len(db['links'])}\n"
         f"Đã gửi: {db['sent']}\n"
-        f"Đang chờ xác nhận: {pending_send}"
+        f"Chờ xác nhận: {pending_send}"
     )
 
 
@@ -676,30 +895,33 @@ async def start(update, context):
 
     await update.message.reply_text(
         "HUYDAIXUVN TELEGRAM MANAGER\n\n"
-        "/setapi - Cấu hình API ID và HASH\n"
+        "/setapi - Cấu hình API\n"
         "/login - Đăng nhập Telegram\n"
+        "/resend - Gửi lại OTP\n"
         "/groups - Xem nhóm admin\n"
-        "/setgroup ID - Chọn một nhóm\n"
-        "/addlink URL - Thêm link cộng dồn\n"
-        "/links - Xem link\n"
+        "/setgroup ID - Chọn nhóm\n"
+        "/addlink URL - Thêm link\n"
+        "/links - Xem danh sách link\n"
         "/clearlinks - Xóa link\n"
-        "/set - Lưu nội dung đã gửi vào bot\n"
+        "/set - Lưu nội dung forward\n"
         "/preview - Xem nội dung\n"
-        "/send - Gửi và xác nhận\n"
-        "/stop - Hủy xác nhận\n"
+        "/send - Gửi có xác nhận\n"
+        "/stop - Hủy yêu cầu\n"
         "/status - Trạng thái\n"
-        "/cancel - Hủy đăng nhập/cấu hình"
+        "/cancel - Hủy thao tác"
     )
 
 
-# ==========================================
+# ======================================
 # MAIN
-# ==========================================
+# ======================================
 
 def main():
-    if not BOT_TOKEN or not ADMIN_ID:
+    global bot_app
+
+    if not BOT_TOKEN:
         raise RuntimeError(
-            "Hãy cấu hình BOT_TOKEN và ADMIN_ID trên Render."
+            "Thiếu BOT_TOKEN trong Render Environment."
         )
 
     threading.Thread(
@@ -707,35 +929,66 @@ def main():
         daemon=True
     ).start()
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(False)
+        .build()
+    )
 
     api_handler = ConversationHandler(
-        entry_points=[CommandHandler("setapi", setapi)],
+        entry_points=[
+            CommandHandler("setapi", setapi)
+        ],
         states={
-            API_ID_STEP: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, api_id_step)
+            API_ID_STATE: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    api_id_step
+                )
             ],
-            API_HASH_STEP: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, api_hash_step)
+            API_HASH_STATE: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    api_hash_step
+                )
             ]
         },
-        fallbacks=[CommandHandler("cancel", cancel)]
+        fallbacks=[
+            CommandHandler("cancel", cancel)
+        ],
+        allow_reentry=True
     )
 
     login_handler = ConversationHandler(
-        entry_points=[CommandHandler("login", login_start)],
+        entry_points=[
+            CommandHandler("login", login_start)
+        ],
         states={
-            PHONE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, phone_step)
+            PHONE_STATE: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    phone_step
+                )
             ],
-            OTP: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, otp_step)
+            OTP_STATE: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    otp_step
+                ),
+                CommandHandler("resend", resend_otp)
             ],
-            PASSWORD: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, password_step)
+            PASSWORD_STATE: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    password_step
+                )
             ]
         },
-        fallbacks=[CommandHandler("cancel", cancel)]
+        fallbacks=[
+            CommandHandler("cancel", cancel)
+        ],
+        allow_reentry=True
     )
 
     app.add_handler(api_handler)
@@ -744,18 +997,25 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("groups", groups))
     app.add_handler(CommandHandler("setgroup", setgroup))
+
     app.add_handler(CommandHandler("addlink", addlink))
     app.add_handler(CommandHandler("links", links))
     app.add_handler(CommandHandler("clearlinks", clearlinks))
+
     app.add_handler(CommandHandler("set", set_draft))
     app.add_handler(CommandHandler("preview", preview))
+
     app.add_handler(CommandHandler("send", send_command))
     app.add_handler(CommandHandler("stop", stop))
     app.add_handler(CommandHandler("status", status))
 
-    app.add_handler(CallbackQueryHandler(send_callback))
+    app.add_handler(
+        CallbackQueryHandler(
+            send_callback,
+            pattern=r"^send_(confirm|cancel)$"
+        )
+    )
 
-    # Nhận nội dung mẫu được gửi hoặc forward trong private chat.
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
@@ -763,8 +1023,13 @@ def main():
         )
     )
 
-    print("HuyDaiXu Manager started.")
-    app.run_polling()
+    bot_app = app
+
+    print("HUYDAIXUVN MANAGER STARTED")
+
+    app.run_polling(
+        drop_pending_updates=True
+    )
 
 
 if __name__ == "__main__":
