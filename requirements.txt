@@ -1,2 +1,2 @@
-python-telegram-bot>=22.0
-httpx>=0.28.1
+telethon
+python-telegram-bot==22.5
